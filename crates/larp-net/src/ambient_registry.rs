@@ -121,6 +121,10 @@ impl Registry {
             .filter(|h| h.lease == l && now < h.until)
             .ok_or(Error::Stale)
     }
+    /// `l` is the cell's current, unexpired lease.
+    pub fn holds(&self, l: Lease, now: u64) -> bool {
+        self.valid(l, now).is_ok()
+    }
     pub fn release(&mut self, l: Lease, now: u64) -> R<()> {
         self.valid(l, now)?;
         self.holders.remove(&l.cell);

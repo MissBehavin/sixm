@@ -264,6 +264,8 @@ struct Peer {
     /// What they wear; `None` until they say (a game too old to).
     look: Option<(Vec<u32>, Option<crate::proto::LookVariants>)>,
     receives_looks: bool,
+    /// Their game takes traffic leases ([`crate::traffic::TRAFFIC_FORMAT`]).
+    traffic: bool,
     /// The copy of the world they are in.
     zone: u32,
     /// Voice frames taken from them in the second that began then.
@@ -317,6 +319,9 @@ struct ObjectWindow {
     share_zero_tag: [u64; 2],
     share_nonfinite: [u64; 2],
     share_follower_overlap: [u64; 2],
+    // Shares of people or parked cars in a leased zone from a game that
+    // does not hold the cell.
+    share_unleased: [u64; 2],
     transferred: [u64; 2],
     removed: [u64; 2],
     // Accepted object-state packets, not counts of unique entities.
@@ -400,6 +405,12 @@ struct Hub {
     object_window: ObjectWindow,
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
+    /// The server leases each cell's people and traffic to one game
+    /// ([`crate::traffic`]), in zones where every game can take a lease.
+    traffic_leases: bool,
+    traffic: crate::traffic::Director,
+    /// The clock leases are counted on.
+    started: Instant,
     next_id: u32,
     /// Each player's id, by key, for as long as the server runs: a player
     /// who comes back (a game reloaded, crashed or lost its network) gets
@@ -456,6 +467,19 @@ impl Hub {
 
     fn zone_of(&self, id: u32) -> u32 {
         self.peers.get(&id).map_or(0, |p| p.zone)
+    }
+
+    /// `zone`'s people and traffic go by leases: leasing is on and every
+    /// game there takes leases, so no game there makes them the old way.
+    fn leased(&self, zone: u32) -> bool {
+        self.traffic_leases && !self.own_peds && {
+            let mut there = self.peers.values().filter(|p| p.zone == zone).peekable();
+            there.peek().is_some() && there.all(|p| p.traffic)
+        }
+    }
+
+    fn lease_clock(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Tells everyone in `zone` but `except` (0: all of them).
@@ -817,6 +841,13 @@ impl Server {
         hub(&self.hub).own_peds = own;
     }
 
+    /// `true`: lease each cell's people and traffic to one game, in zones
+    /// where every game can take a lease (see [`crate::traffic`]). Games
+    /// that joined before this was turned on are not told until they rejoin.
+    pub fn set_traffic_leases(&self, on: bool) {
+        hub(&self.hub).traffic_leases = on;
+    }
+
     /// The world now, its clock run on.
     pub fn world(&self) -> World {
         hub(&self.hub).world_now()
@@ -1141,6 +1172,9 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
         own_peds: false,
+        traffic_leases: false,
+        traffic: crate::traffic::Director::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs())),
+        started: Instant::now(),
         next_id: 1,
         ids: std::collections::HashMap::new(),
         zones: std::collections::HashMap::new(),
@@ -1217,6 +1251,10 @@ async fn keep(shared: Shared, log: Log) {
             // No groups: every leader None, no followers.
             let zones = if h.own_peds { Default::default() } else { zones };
             for zone in zones {
+                // Leases decide who makes a leased zone's people: no leaders there.
+                if h.leased(zone) {
+                    continue;
+                }
                 let there: Vec<(u32, [f32; 3])> = at.iter().copied().filter(|(id, _)| h.zone_of(*id) == zone).collect();
                 now.extend(populations_riding(&there, &before, &riding));
             }
@@ -1236,6 +1274,20 @@ async fn keep(shared: Shared, log: Log) {
                 log(format!("#{id} shows #{l}'s population"));
             }
             send_to(&shared, id, ServerMsg::Population { leader, followers });
+        }
+        // Traffic leases.
+        let leases = {
+            let mut h = hub(&shared);
+            let now = h.lease_clock();
+            let zones: std::collections::BTreeSet<u32> = h.peers.values().map(|p| p.zone).filter(|z| h.leased(*z)).collect();
+            let seen: Vec<crate::traffic::Seen> = h.peers.iter().filter_map(|(id, p)| {
+                let fresh = p.raw_pose.is_some_and(|(_, t)| t.elapsed() <= Duration::from_secs(2));
+                Some(crate::traffic::Seen { id: *id, zone: p.zone, pos: p.pos?, fresh })
+            }).collect();
+            h.traffic.step(now, &seen, &zones)
+        };
+        for (id, cells) in leases {
+            send_to(&shared, id, ServerMsg::TrafficCells { cells, ttl_ms: crate::traffic::LEASE_TTL_MS });
         }
         odd = !odd;
         if odd {
@@ -1258,6 +1310,16 @@ async fn keep(shared: Shared, log: Log) {
                 if due { registry[class] += 1; }
                 let owner_at = h.peers.get(&o.owner).and_then(|p| p.pos);
                 if ambient(o) {
+                    // In a leased zone a person or parked car belongs to its
+                    // cell's holder: crossing into another's cell hands it on.
+                    let zone = h.zone_of(o.owner);
+                    let holder = h.leased(zone).then(|| h.traffic.holder(zone, o.pos)).flatten();
+                    if let Some(n) = holder.filter(|n| *n != o.owner && !occupied_parked(&h, o)) {
+                        let o = h.objects.get_mut(&id).expect("object");
+                        o.assign_owner(n);
+                        moved.push(o.clone());
+                        continue;
+                    }
                     if owner_at.is_some_and(|p| dist(p, o.pos) > PED_FAR) && !occupied_parked(&h, o) {
                         let (owner, at, ped) = (o.owner, o.pos, o.kind == ObjectKind::Ped);
                         // A person goes on in the game of whoever is still by them.
@@ -1527,7 +1589,13 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             if h.object_window.reject_share(kind, have >= most, tag, &pos) {
                 return (String::new(), None);
             }
-            if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
+            let zone = h.zone_of(id);
+            if (kind == ObjectKind::Ped || parked) && h.leased(zone) {
+                if h.traffic.holder(zone, pos) != Some(id) {
+                    bump(&mut h.object_window.share_unleased, kind);
+                    return (String::new(), None);
+                }
+            } else if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
                 bump(&mut h.object_window.share_follower_overlap, kind);
                 return (String::new(), None);
             }
@@ -1659,7 +1727,7 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
     let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| Error::Io(e.to_string()))?;
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
-    let Some(ClientMsg::Hello { name, key, version, build, outfits, street }) = crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO).await? else {
+    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, traffic }) = crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO).await? else {
         return Err(Error::Protocol("no hello".into()));
     };
     let key = key.to_ascii_lowercase();
@@ -1729,6 +1797,7 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
         let mut welcome = ServerMsg::Welcome {
             id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
             objects: Vec::new(), resources, street_session, vehicle_looks: Some(true),
+            traffic: (h.traffic_leases && traffic == Some(crate::traffic::TRAFFIC_FORMAT)).then_some(crate::traffic::TRAFFIC_FORMAT),
         };
         let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
         let name = match &mut h.character_names {
@@ -1763,7 +1832,7 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
             }
         }
         let announced = h.peers.get(&id).is_some_and(|p| p.announced);
-        let stale = h.peers.insert(id, Peer { admitted_at: Instant::now(), session, announced, info: PlayerInfo { id, name: name.clone(), key: key.clone() }, conn: conn.clone(), tx, pos: None, far_sent: None, last_state_seq: None, street_session,last_enroll:0, last_share:[None;3], raw_pose:None, driver_hold:None, seat_parent: None, passenger_at: None, driver_at: None, seat: crate::proto::NO_SEAT, car: None, heading: 0.0, population: None, look: None, receives_looks, zone, voice_sent: None, radio_sent: None, voice_mode: 1, voice_wideband:false, voice_heard: Vec::new(), feed: Feed::default(), out: Outbox::new(conn.clone(), GATHER), said: None });
+        let stale = h.peers.insert(id, Peer { admitted_at: Instant::now(), session, announced, info: PlayerInfo { id, name: name.clone(), key: key.clone() }, conn: conn.clone(), tx, pos: None, far_sent: None, last_state_seq: None, street_session,last_enroll:0, last_share:[None;3], raw_pose:None, driver_hold:None, seat_parent: None, passenger_at: None, driver_at: None, seat: crate::proto::NO_SEAT, car: None, heading: 0.0, population: None, look: None, receives_looks, traffic: traffic == Some(crate::traffic::TRAFFIC_FORMAT), zone, voice_sent: None, radio_sent: None, voice_mode: 1, voice_wideband:false, voice_heard: Vec::new(), feed: Feed::default(), out: Outbox::new(conn.clone(), GATHER), said: None });
         // Serialize the tail and initial looks with all later zone updates.
         let tx = &h.peers[&id].tx;
         let visible = h.objects.values().filter(|o| h.zone_of(o.owner) == zone
@@ -2311,7 +2380,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
     use crate::proto::{MAX_MESSAGE, VehicleLooks, checked_body};
     let envelope = |objects| ServerMsg::Welcome {
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64) }],
-        world: World::default(), objects, street_session: Some(123), vehicle_looks: Some(true),
+        world: World::default(), objects, street_session: Some(123), vehicle_looks: Some(true), traffic: Some(1),
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
     let all: Vec<_> = (0..4992u32).map(|i| NetObject {

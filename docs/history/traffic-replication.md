@@ -55,3 +55,34 @@ brief loss/jitter. Assert one car per ID, no collisions caused by replication
 overlap, no clear before verified local binding, and no hard recovery based
 on stale data. Check both game modes independently and keep full vanilla
 ambient simulation outside shared areas.
+
+## Step 3, server side (staged, off by default)
+
+`crates/larp-net/src/traffic.rs` wires the lease registry into the live
+server behind `sixm-server --traffic-leases` (`Server::set_traffic_leases`).
+
+- Capability: a game offers `traffic: 1` in its hello; the server answers
+  `traffic: 1` in its welcome only when leasing is on. Older games and servers
+  see nothing new. A zone is leased only when every game in it offered the
+  format; one older game keeps the whole zone on population leaders, so two
+  kinds of maker never share an area.
+- Cells are 128 m squares (`ambient_registry::Cell`). Each fresh player wants
+  its own cell and the eight around it; each wanted cell goes to the nearest
+  fresh player (lowest id on a tie). A holder keeps a cell while it stays within
+  two cells, so ownership does not flip at a boundary.
+- A holder whose poses stop is not taken for gone: its lease runs out after
+  6 s and only then moves. A player who leaves the server loses its cells on the
+  next round. Every grant has a new, higher generation.
+- `ServerMsg::TrafficCells` carries a holder's whole list (a missing cell is
+  revoked), resent every 2 s with a 6 s deadline the game keeps on its own.
+- In a leased zone, a Share of a ped or parked car is accepted only from the
+  holder of the cell at its position (`share_unleased` counts the rest), and the
+  population leader messages say no leader. A shared ped or parked car whose
+  cell has another holder is handed to it (same object id, new owner epoch),
+  so crossing a cell is a transfer, not a respawn.
+
+Not in this step: the game mod does not offer the format yet
+(`Client::connect_with_traffic`), so nothing changes in play until
+`mods/sixm/src/npcs.rs` makes people and traffic from `Client::traffic_cells`
+instead of the population leader. The exact vehicle instance and seat binding
+(step 2) and complete baselines for late joiners are still open.

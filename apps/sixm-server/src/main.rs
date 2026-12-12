@@ -112,6 +112,9 @@ struct Args {
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
+    /// Experimental: lease each 128 m cell's people and traffic to one game (docs/history/traffic-replication.md). Only where every game there can take leases; the others keep the old way.
+    #[arg(long)]
+    traffic_leases: bool,
     /// Require a unique character name before joining either mode.
     #[arg(long)]
     first_join: bool,
@@ -347,7 +350,7 @@ fn main() {
             let admins = Admins { keys: std::sync::Arc::new(std::sync::RwLock::new(admins)), file: admins_path };
             let character_names = args.first_join.then(|| std::path::Path::new(&args.key).with_extension("character-names.json"));
             let builds = BuildPolicy { min_build: args.min_build, refuse: args.old_builds == config::OldBuilds::Refuse };
-            serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins), args.own_peds, character_names, rules)
+            serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins), (args.own_peds, args.traffic_leases), character_names, rules)
         }
         Some(Command::Links { what }) => match links::links(&what) {
             Ok(said) => println!("{said}"),
@@ -610,7 +613,7 @@ fn serve(
     (who, public, open_port, introduce, config_path): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf),
     cert: std::path::PathBuf,
     (resource_dir, admins): (std::path::PathBuf, Admins),
-    own_peds: bool,
+    (own_peds, traffic_leases): (bool, bool),
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
 ) {
@@ -639,6 +642,10 @@ fn serve(
             println!("{} UDP port {} is in use on this PC: using {} instead", stamp(), bind.port(), server.addr.port());
         }
         server.set_own_peds(own_peds);
+        server.set_traffic_leases(traffic_leases);
+        if traffic_leases {
+            println!("{} traffic leases on (experimental)", stamp());
+        }
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
         println!("{} builds: min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
         println!("{} world: {}", stamp(), show(&server.world()));

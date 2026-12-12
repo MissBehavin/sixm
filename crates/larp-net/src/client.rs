@@ -183,6 +183,12 @@ pub struct View {
     pub population_leader: Option<u32>,
     /// While ours: how many players near us show clones of our people.
     pub population_followers: u32,
+    /// The server leases traffic to us ([`crate::traffic::TRAFFIC_FORMAT`]):
+    /// [`View::traffic_cells`] says where our game makes people and traffic,
+    /// and [`View::population_leader`] is not used.
+    pub traffic: bool,
+    /// The cells leased to us, and until when each holds.
+    pub traffic_cells: Vec<(crate::proto::TrafficCell, Instant)>,
 }
 
 impl View {
@@ -429,6 +435,10 @@ pub fn resolve(addr: &str) -> Result<SocketAddr, Error> {
     all.iter().find(|a| a.is_ipv4()).or(all.first()).copied().ok_or_else(|| Error::Io(format!("{addr}: no address")))
 }
 
+/// What our hello offers besides the basics: outfits, street cars, our
+/// build, traffic leases.
+type Hello = (Option<bool>, bool, Option<u32>, bool);
+
 impl Client {
     /// Starts connecting to `addr` as `name` with `identity`; returns at
     /// once (see [`Client::view`] and [`Client::events`]).
@@ -444,13 +454,25 @@ impl Client {
 
     /// As [`Client::connect_pinned`], with the optional build shipped with this client.
     pub fn connect_build(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build), Ways::usual())
+        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, false), Ways::usual())
+    }
+
+    /// As [`Client::connect_build`], offering to take traffic leases: on a
+    /// server that leases traffic, [`View::traffic_cells`] then fill in.
+    pub fn connect_with_traffic(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, true), Ways::usual())
+    }
+
+    /// The cells leased to us now: where our game makes people and traffic.
+    pub fn traffic_cells(&self) -> Vec<crate::proto::TrafficCell> {
+        let now = Instant::now();
+        lock(&self.view).traffic_cells.iter().filter(|(_, until)| *until > now).map(|(c, _)| *c).collect()
     }
 
     /// As [`Client::connect_pinned`], asking `ways` for the way in.
     #[cfg(test)]
     pub(crate) fn connect_ways(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, ways: Ways) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, None), ways)
+        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, None, false), ways)
     }
 
     #[cfg(test)]
@@ -460,10 +482,10 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn connect_caps(addr:&str,name:&str,identity:Identity,fingerprint:Option<&str>,outfits:Option<bool>,street:bool)->Result<Client,Error>{
-        Self::connect_by(addr, name, identity, fingerprint, (outfits, street, None), Ways::usual())
+        Self::connect_by(addr, name, identity, fingerprint, (outfits, street, None, false), Ways::usual())
     }
 
-    fn connect_by(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, hello: (Option<bool>, bool, Option<u32>), ways: Ways) -> Result<Client, Error> {
+    fn connect_by(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, hello: Hello, ways: Ways) -> Result<Client, Error> {
         // An invite code names the server, not where it is.
         let code = crate::meet::read_code(addr);
         let to = if code.is_some() { None } else { Some(resolve(addr)?) };
@@ -746,7 +768,7 @@ async fn run(
     name: String,
     identity: Identity,
     pin: Option<String>,
-    (outfits, street, build): (Option<bool>, bool, Option<u32>),
+    (outfits, street, build, traffic): Hello,
     mut cmd: mpsc::UnboundedReceiver<Cmd>,
     events: std::sync::mpsc::Sender<Event>,
     view: Arc<Mutex<View>>,
@@ -793,7 +815,7 @@ async fn run(
     };
     let to = conn.remote_address();
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
-    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true) }).await?;
+    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), traffic: traffic.then_some(crate::traffic::TRAFFIC_FORMAT) }).await?;
     let nonce = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Challenge { nonce }) => nonce,
         Some(ServerMsg::Refused { reason }) => {
@@ -805,8 +827,10 @@ async fn run(
     let nonce = tls::unhex(&nonce).ok_or_else(|| Error::Protocol("challenge not hex".into()))?;
     write_msg(&mut send, &ClientMsg::Proof { signature: identity.sign_hex(&nonce) }).await?;
     let (id, players) = match read_msg::<ServerMsg>(&mut recv).await? {
-        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks }) => {
+        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, traffic: leased }) => {
             let mut v = lock(&view);
+            v.traffic = traffic && leased == Some(crate::traffic::TRAFFIC_FORMAT);
+            v.traffic_cells.clear();
             v.record_world(world, Instant::now());
             v.street_session = street_session.filter(|_| street);
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
@@ -986,6 +1010,12 @@ async fn run(
                 Some(ServerMsg::Population { leader, followers }) => {
                     let mut v = lock(&view);
                     (v.population_leader, v.population_followers) = (leader, followers);
+                }
+                Some(ServerMsg::TrafficCells { cells, ttl_ms }) => {
+                    let until = Instant::now() + Duration::from_millis(ttl_ms.min(crate::traffic::LEASE_TTL_MS));
+                    let mut v = lock(&view);
+                    // Each list is the whole set: a cell not in it is no longer ours.
+                    v.traffic_cells = cells.into_iter().map(|c| (c, until)).collect();
                 }
                 Some(other) => break format!("out of turn: {other:?}"),
                 None => break "the server closed the stream".to_owned(),

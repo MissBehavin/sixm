@@ -30,6 +30,7 @@ pub mod proto;
 pub mod server;
 pub mod update;
 pub mod tls;
+pub mod traffic;
 
 /// The SixM build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
@@ -1751,5 +1752,106 @@ mod tests {
         assert!(!near.view().player_radios.contains_key(&ia), "passenger cannot publish player radio");
 
         drop((a, near, far, server));
+    }
+
+    /// Sends each client's pose every 100 ms until `done` holds for `watch`'s view (or 15 s).
+    fn moving(clients: &[(&Client, [f32; 3])], watch: &Client, done: impl Fn(&View) -> bool) -> View {
+        let until = Instant::now() + Duration::from_secs(15);
+        let mut seq = 1000;
+        loop {
+            seq += 1;
+            for (c, pos) in clients {
+                c.send_state(PlayerState { seq, pos: *pos, ..Default::default() });
+            }
+            let v = watch.view();
+            if done(&v) || Instant::now() > until {
+                return v;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn cells_of(c: &Client) -> std::collections::BTreeSet<(i32, i32)> {
+        c.traffic_cells().iter().map(|t| (t.x, t.y)).collect()
+    }
+
+    /// With leases on, each cell near the players goes to one game, and only
+    /// that game may share people and parked cars there.
+    #[test]
+    fn traffic_leases_give_each_cell_one_maker() {
+        let (_rt, server, addr) = serve();
+        server.set_traffic_leases(true);
+        let a = Client::connect_with_traffic(&addr, "lease-a", Identity::generate().unwrap(), None, None).unwrap();
+        let aid = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        let b = Client::connect_with_traffic(&addr, "lease-b", Identity::generate().unwrap(), None, None).unwrap();
+        let bid = wait_for(&b, |v| v.id.is_some()).id.unwrap();
+        assert!(a.view().traffic && b.view().traffic);
+        let (pa, pb) = ([64.0, 64.0, 0.0], [320.0, 64.0, 0.0]);
+        moving(&[(&a, pa), (&b, pb)], &b, |_| !b.traffic_cells().is_empty() && !a.traffic_cells().is_empty());
+        let (ca, cb) = (cells_of(&a), cells_of(&b));
+        assert!(ca.contains(&(0, 0)) && cb.contains(&(2, 0)), "{ca:?} {cb:?}");
+        assert!(ca.is_disjoint(&cb), "no cell has two makers: {ca:?} {cb:?}");
+        assert!(a.view().population_leader.is_none() && b.view().population_leader.is_none());
+        // b may not make people in a's cell; each may in its own.
+        b.share(ObjectKind::Ped, 0x60, [64.0, 70.0, 0.0], 0.0, 1);
+        b.share(ObjectKind::Ped, 0x61, [330.0, 70.0, 0.0], 0.0, 2);
+        a.share(ObjectKind::Vehicle, 0x62, [70.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
+        let v = moving(&[(&a, pa), (&b, pb)], &a, |v| [0x61, 0x62].iter().all(|m| v.objects.values().any(|o| o.model == *m)));
+        let owners: std::collections::BTreeMap<u64, u32> = v.objects.values().map(|o| (o.model, o.owner)).collect();
+        assert_eq!(owners, [(0x61, bid), (0x62, aid)].into_iter().collect());
+        drop((a, b, server));
+    }
+
+    /// A person a game made goes to the next cell's holder when the first
+    /// game drives off: handed on, not made again.
+    #[test]
+    fn leased_people_go_to_the_new_holder_of_their_cell() {
+        let (_rt, server, addr) = serve();
+        server.set_traffic_leases(true);
+        let a = Client::connect_with_traffic(&addr, "lease-from", Identity::generate().unwrap(), None, None).unwrap();
+        wait_for(&a, |v| v.id.is_some());
+        let b = Client::connect_with_traffic(&addr, "lease-to", Identity::generate().unwrap(), None, None).unwrap();
+        let bid = wait_for(&b, |v| v.id.is_some()).id.unwrap();
+        let (here, far_b) = ([64.0, 64.0, 0.0], [900.0, 64.0, 0.0]);
+        moving(&[(&a, here), (&b, far_b)], &a, |_| cells_of(&a).contains(&(0, 0)));
+        a.share(ObjectKind::Ped, 0x70, [60.0, 60.0, 0.0], 0.0, 1);
+        let v = moving(&[(&a, here), (&b, far_b)], &b, |v| v.objects.values().any(|o| o.model == 0x70));
+        let ped = v.objects.values().find(|o| o.model == 0x70).expect("shared").id;
+        // a leaves (three cells and more away), b comes to the person.
+        let v = moving(&[(&a, [600.0, 64.0, 0.0]), (&b, [70.0, 64.0, 0.0])], &b, |v| v.objects.get(&ped).is_some_and(|o| o.owner == bid));
+        assert_eq!(v.objects.get(&ped).map(|o| o.owner), Some(bid), "same id, new owner");
+        assert!(cells_of(&b).contains(&(0, 0)));
+        drop((a, b, server));
+    }
+
+    /// One game that can't take leases keeps its zone on the old way: no
+    /// cells for anyone there, population leaders as before.
+    #[test]
+    fn a_game_without_leases_keeps_its_zone_the_old_way() {
+        let (_rt, server, addr) = serve();
+        server.set_traffic_leases(true);
+        let a = Client::connect_with_traffic(&addr, "lease-new", Identity::generate().unwrap(), None, None).unwrap();
+        let aid = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        moving(&[(&a, [64.0, 64.0, 0.0])], &a, |_| !a.traffic_cells().is_empty());
+        let old = Client::connect(&addr, "lease-old", Identity::generate().unwrap()).unwrap();
+        wait_for(&old, |v| v.id.is_some());
+        assert!(!old.view().traffic);
+        let v = moving(&[(&a, [64.0, 64.0, 0.0]), (&old, [80.0, 64.0, 0.0])], &old, |v| v.population_leader == Some(aid) && a.traffic_cells().is_empty());
+        assert_eq!(v.population_leader, Some(aid));
+        assert!(a.traffic_cells().is_empty(), "the lease ended when an older game came");
+        drop((a, old, server));
+    }
+
+    /// Off (the default), a game that offers leases is never told of any.
+    #[test]
+    fn traffic_leases_are_off_by_default() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect_with_traffic(&addr, "lease-off", Identity::generate().unwrap(), None, None).unwrap();
+        wait_for(&a, |v| v.id.is_some());
+        // Long enough for a few lease rounds (one a second).
+        let until = Instant::now() + Duration::from_secs(3);
+        moving(&[(&a, [64.0, 64.0, 0.0])], &a, |_| Instant::now() > until);
+        assert!(!a.view().traffic && a.traffic_cells().is_empty());
+        drop((a, server));
     }
 }

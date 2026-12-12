@@ -553,6 +553,10 @@ pub enum ClientMsg {
         outfits: Option<bool>,
         #[serde(default, skip_serializing_if="Option::is_none")]
         street: Option<bool>,
+        /// The traffic format the game speaks ([`crate::traffic::TRAFFIC_FORMAT`]);
+        /// older games omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        traffic: Option<u32>,
     },
     /// The server's challenge signed with the key (hex).
     Proof { signature: String },
@@ -628,6 +632,10 @@ pub enum ServerMsg {
         street_session:Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vehicle_looks: Option<bool>,
+        /// The traffic format in use, only to a game that offered it and
+        /// only when the server leases traffic: then [`ServerMsg::TrafficCells`] come.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        traffic: Option<u32>,
     },
     StreetDenied { request:u32 },
     Refused { reason: String },
@@ -669,6 +677,10 @@ pub enum ServerMsg {
     /// and show clones of theirs), or yours when `None`, with `followers`
     /// players near you showing clones of yours. Sent when it changes.
     Population { leader: Option<u32>, followers: u32 },
+    /// The cells whose people and traffic your game makes, all of them: a
+    /// cell not listed is not yours (any more). Each holds for `ttl_ms` from
+    /// now unless sent again. Only to a game that offered a traffic format.
+    TrafficCells { cells: Vec<TrafficCell>, ttl_ms: u64 },
 }
 
 /// Real driver control inputs read from a road/bike vehicle's control
@@ -1351,7 +1363,7 @@ mod tests {
 
         let msg = ClientMsg::Hello {
             name: "\u{1f600}".repeat(32), key: "f".repeat(64), version: VERSION,
-            outfits: Some(true), street: Some(true), build: Some(u32::MAX),
+            outfits: Some(true), street: Some(true), build: Some(u32::MAX), traffic: Some(u32::MAX),
         };
         let bytes = serde_json::to_vec(&msg).unwrap();
         assert!(bytes.len() <= MAX_HELLO && MAX_HELLO == 4096);
@@ -1827,6 +1839,16 @@ mod tests {
     }
 }
 
+/// A 128 m square of one copy of the world (`instance`: the zone), leased to
+/// one game at a time. A higher `generation` is a newer lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficCell {
+    pub instance: u32,
+    pub x: i32,
+    pub y: i32,
+    pub generation: u64,
+}
+
 /// In a shared vehicle's tag: a parked car of its owner's world. It goes as
 /// an NPC does (not kept far from everyone) until a driver takes it.
 pub const PARKED_TAG: u32 = 1 << 31;
@@ -1953,6 +1975,7 @@ mod vehicle_paint_tests {
             resources: Vec::new(),
             street_session: None,
             vehicle_looks: Some(true),
+            traffic: Some(1),
         };
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -1962,6 +1985,20 @@ mod vehicle_paint_tests {
         let legacy_msg: LegacyServerMsg =
             serde_json::from_value(serde_json::to_value(&new_welcome).unwrap()).unwrap();
         assert!(matches!(legacy_msg, LegacyServerMsg::Welcome { id: 1, objects } if objects.len() == 1));
+    }
+
+    #[test]
+    fn traffic_format_is_optional_on_the_wire() {
+        // An older game's hello has no traffic format.
+        let old = r#"{"t":"hello","name":"a","key":"00","version":11,"outfits":true,"street":true}"#;
+        assert!(matches!(serde_json::from_str::<ClientMsg>(old).unwrap(), ClientMsg::Hello { traffic: None, .. }));
+        // A newer one that doesn't offer it writes nothing for it.
+        let quiet = ClientMsg::Hello { name: "a".into(), key: "00".into(), version: VERSION, build: None, outfits: None, street: None, traffic: None };
+        assert!(!serde_json::to_string(&quiet).unwrap().contains("traffic"));
+        let offer = ClientMsg::Hello { name: "a".into(), key: "00".into(), version: VERSION, build: None, outfits: None, street: None, traffic: Some(1) };
+        assert_eq!(serde_json::from_str::<ClientMsg>(&serde_json::to_string(&offer).unwrap()).unwrap(), offer);
+        let cells = ServerMsg::TrafficCells { cells: vec![TrafficCell { instance: 0, x: -3, y: 7, generation: 9 }], ttl_ms: 6000 };
+        assert_eq!(serde_json::from_str::<ServerMsg>(&serde_json::to_string(&cells).unwrap()).unwrap(), cells);
     }
 
     #[test]
